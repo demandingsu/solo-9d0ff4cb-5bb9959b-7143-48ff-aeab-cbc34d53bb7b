@@ -8,13 +8,13 @@ from sqlalchemy.orm import Session
 from .database import engine, get_db
 from .models import (
     Arrangement,
-    Base,
     BeanBatch,
     Cup,
     ErrorReport,
     Group,
     RepourItem,
     RepourSheet,
+    SubmissionRecord,
     Taster,
     utcnow,
 )
@@ -25,31 +25,41 @@ from .schemas import (
     ClaimIn,
     GroupOut,
     GroupSummary,
+    LegacyGroupOut,
     PourIn,
     RepourSheetOut,
+    SubmissionRecordOut,
     SubmitIn,
     TasterIn,
     TasterOut,
+    TraceOut,
 )
 from .services import (
     STATE_LOCK,
+    SEQ,
+    archive_submission,
     batch_names,
     cup_out,
     full_withdrawal,
     group_out,
+    init_schema,
+    record_out,
+    register_pour,
     reset_and_seed,
     seed_if_empty,
     sheet_out,
     single_repour,
+    trace_usage,
 )
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    Base.metadata.create_all(engine)
+    init_schema(engine)  # create_all + 旧库补 actual_bag_no 列
     db = next(get_db())
     try:
         seed_if_empty(db)
+        SEQ.init_from_db(db)  # 留档序号以库里最大值为底，重启不回退
     finally:
         db.close()
     yield
@@ -159,17 +169,18 @@ def get_group(group_id: int, db: Session = Depends(get_db)):
     return group_out(group, batch_names(db))
 
 
-@app.post("/cups/{code}/pour", summary="按杯码登记实际用豆")
-def register_pour(code: str, payload: PourIn, db: Session = Depends(get_db)):
-    cup = get_cup_or_404(db, code)
-    if cup.status == "voided":
-        raise HTTPException(409, f"杯码 {cup.code} 已作废，不能登记")
-    batch = db.get(BeanBatch, payload.batch_id)
-    if batch is None:
-        raise HTTPException(404, f"豆批 {payload.batch_id} 不存在")
-    cup.actual_batch_id = batch.id
-    db.commit()
-    return cup_out(cup, batch_names(db))
+@app.post("/cups/{code}/pour", summary="按杯码登记实际用豆（可填袋号；换批未重填袋号则清空）")
+def register_pour_endpoint(code: str, payload: PourIn, db: Session = Depends(get_db)):
+    with STATE_LOCK:  # 与交杯共用一把锁：同时提交时按锁内办成的先后留档
+        cup = get_cup_or_404(db, code)
+        if cup.status == "voided":
+            raise HTTPException(409, f"杯码 {cup.code} 已作废，不能登记")
+        batch = db.get(BeanBatch, payload.batch_id)
+        if batch is None:
+            raise HTTPException(404, f"豆批 {payload.batch_id} 不存在")
+        register_pour(db, cup, batch.id, payload.bag_no)
+        db.commit()
+        return cup_out(cup, batch_names(db))
 
 
 # ---------- 交杯 ----------
@@ -208,8 +219,12 @@ def submit(payload: SubmitIn, db: Session = Depends(get_db)):
         if unpoured:
             raise HTTPException(409, f"以下杯码尚未登记实际用豆: {unpoured}")
 
+        now = utcnow()
         group.status = "submitted"
-        group.submitted_at = utcnow()
+        group.submitted_at = now
+        # 同事务留档：记下当时的评员与三杯各自的实际豆批、袋号。
+        # 留档写库失败会抛异常 -> 整事务回滚，交杯也不生效。
+        archive_submission(db, group, list(cups.values()))
         db.commit()
         return group_out(group, batch_names(db))
 
@@ -294,3 +309,36 @@ def claim_group(group_id: int, payload: ClaimIn, db: Session = Depends(get_db)):
         group.taster_id = taster.id
         db.commit()
         return group_out(group, batch_names(db))
+
+
+# ---------- 交杯留档与追查 ----------
+
+@app.get("/submission-records", response_model=list[SubmissionRecordOut],
+         summary="交杯留档列表（不可变快照，按办成先后）")
+def list_submission_records(group_id: int | None = None, db: Session = Depends(get_db)):
+    stmt = select(SubmissionRecord).order_by(SubmissionRecord.seq)
+    if group_id is not None:
+        stmt = stmt.where(SubmissionRecord.group_id == group_id)
+    return [record_out(r) for r in db.scalars(stmt).all()]
+
+
+@app.get("/submission-records/{record_id}", response_model=SubmissionRecordOut,
+         summary="单条交杯留档")
+def get_submission_record(record_id: int, db: Session = Depends(get_db)):
+    record = db.get(SubmissionRecord, record_id)
+    if record is None:
+        raise HTTPException(404, f"交杯留档 {record_id} 不存在")
+    return record_out(record)
+
+
+@app.get("/traces", response_model=TraceOut,
+         summary="按豆批+袋号追查：确用该袋的杯 / 同批缺袋号的待核杯 / 旧库待核组")
+def trace(batch_id: int, bag_no: str, db: Session = Depends(get_db)):
+    bag_no = bag_no.strip()
+    if not bag_no:
+        raise HTTPException(422, "袋号不能为空")
+    batch = db.get(BeanBatch, batch_id)
+    if batch is None:
+        raise HTTPException(404, f"豆批 {batch_id} 不存在")
+    with STATE_LOCK:
+        return trace_usage(db, batch.id, batch.name, bag_no)

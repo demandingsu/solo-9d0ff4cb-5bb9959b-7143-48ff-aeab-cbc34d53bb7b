@@ -64,7 +64,8 @@ class Group(Base):
 
 
 class Cup(Base):
-    """一杯。planned = 出杯单计划用豆，actual = 按杯码登记的实际用豆"""
+    """一杯。planned = 出杯单计划用豆，actual = 按杯码登记的实际用豆，
+    actual_bag_no = 实际用豆的袋号（可空）。换豆批且未重新填袋号时清空。"""
 
     __tablename__ = "cups"
 
@@ -74,6 +75,7 @@ class Cup(Base):
     position: Mapped[int] = mapped_column()  # 杯位 1..3
     planned_batch_id: Mapped[int] = mapped_column(ForeignKey("bean_batches.id"))
     actual_batch_id: Mapped[int | None] = mapped_column(ForeignKey("bean_batches.id"), nullable=True)
+    actual_bag_no: Mapped[str | None] = mapped_column(String(50), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="valid")  # valid / voided
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     voided_at: Mapped[datetime | None] = mapped_column(nullable=True)
@@ -125,3 +127,45 @@ class ErrorReport(Base):
     cup_id: Mapped[int] = mapped_column(ForeignKey("cups.id"), unique=True)
     sheet_id: Mapped[int] = mapped_column(ForeignKey("repour_sheets.id"))
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class SubmissionRecord(Base):
+    """交杯留档（不可变快照）：交杯成功那一刻的评员与三杯实际豆批/袋号。
+
+    之后即便杯的登记被修改、整组被撤回，本表也不随之变动，追查永远反映交杯当时。
+    seq 为进程内单调递增的办成序号，与 pour 登记共用，保证按实际生效先后留档。
+    一个组至多成功交杯一次（撤回后由补冲新组重新交杯），故 group_id 唯一。
+    """
+
+    __tablename__ = "submission_records"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    seq: Mapped[int] = mapped_column(unique=True)
+    group_id: Mapped[int] = mapped_column(ForeignKey("groups.id"), unique=True)
+    taster_id: Mapped[int | None] = mapped_column(ForeignKey("tasters.id"), nullable=True)
+    # 冗余名称快照：评员/豆批日后被改名或删除时，留档仍可读
+    taster_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+    group: Mapped[Group] = relationship()
+    taster: Mapped[Taster | None] = relationship()
+    cups: Mapped[list["SubmissionCup"]] = relationship(
+        back_populates="record", order_by="SubmissionCup.position"
+    )
+
+
+class SubmissionCup(Base):
+    """交杯留档的单杯快照：杯码、杯位、当时的实际豆批与袋号。"""
+
+    __tablename__ = "submission_cups"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    record_id: Mapped[int] = mapped_column(ForeignKey("submission_records.id"))
+    cup_id: Mapped[int] = mapped_column(ForeignKey("cups.id"))
+    position: Mapped[int] = mapped_column()
+    cup_code: Mapped[str] = mapped_column(String(20))
+    actual_batch_id: Mapped[int] = mapped_column(ForeignKey("bean_batches.id"))
+    actual_batch_name: Mapped[str] = mapped_column(String(100))
+    actual_bag_no: Mapped[str | None] = mapped_column(String(50), nullable=True)
+
+    record: Mapped[SubmissionRecord] = relationship(back_populates="cups")

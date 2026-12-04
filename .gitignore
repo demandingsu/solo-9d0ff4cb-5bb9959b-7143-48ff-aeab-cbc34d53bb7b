@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 cupping.db
 .pytest_cache/
+.venv/
+*.db
